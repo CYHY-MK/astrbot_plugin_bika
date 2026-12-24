@@ -27,10 +27,10 @@
   "image_host": {
     "description": "图片线路",
     "type": "string",
-    "default": "镜像",
-    "options": ["镜像", "直连"],
-    "labels": ["镜像（推荐）", "直连"],
-    "hint": "镜像会把 storage-*.picacomic.com 换成当前线路的域名，大陆网络更稳定"
+    "default": "自动",
+    "options": ["自动", "镜像", "直连"],
+    "labels": ["自动（推荐）", "镜像优先", "直连优先"],
+    "hint": "自动模式会按图片格式选择线路（新格式 m/v1 直连、旧格式 tobeimg 镜像），失败时自动切换并记住可用线路"
   },
   "image_quality": {
     "description": "图片质量",

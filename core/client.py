@@ -78,6 +78,7 @@ class BikaClient:
         timeout: int = 30,
         image_quality: str = "medium",
         max_retry: int = 2,
+        image_host: str = "自动",
     ) -> None:
         self.account = (account or "").strip()
         self.password = password or ""
@@ -85,6 +86,9 @@ class BikaClient:
         self.image_quality = image_quality if image_quality in IMAGE_QUALITIES else "medium"
         self.max_retry = max(0, int(max_retry or 0))
         self.proxy = (proxy or "").strip()
+        self.image_host = (image_host or "自动").strip()
+        # 图片线路偏好缓存：key -> True(直连优先) / False(镜像优先)
+        self._image_pref: dict[str, bool] = {}
 
         self._api_base = (api_base or DEFAULT_API_BASE).strip().rstrip("/")
         self._session: aiohttp.ClientSession | None = None
@@ -117,8 +121,14 @@ class BikaClient:
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
+            import socket
+
             timeout = aiohttp.ClientTimeout(total=self.timeout, connect=12)
-            kwargs: dict[str, Any] = {"timeout": timeout}
+            # 图片 / 接口域名同时有 AAAA 记录但本机 IPv6 不通，固定 IPv4 避免解析卡顿
+            connector = aiohttp.TCPConnector(
+                family=socket.AF_INET, limit=0, ttl_dns_cache=300
+            )
+            kwargs: dict[str, Any] = {"timeout": timeout, "connector": connector}
             if self.proxy:
                 kwargs["proxy"] = self.proxy
             self._session = aiohttp.ClientSession(**kwargs)
@@ -448,7 +458,13 @@ class BikaClient:
     # ------------------------------------------------------------------
     # 图片下载
     # ------------------------------------------------------------------
-    async def download_image(self, url: str, referer: str = "") -> bytes:
+    async def download_image(
+        self,
+        url: str,
+        referer: str = "",
+        retries: int | None = None,
+        connect_timeout: int = 10,
+    ) -> bytes:
         """下载图片，失败时自动重试。"""
         session = self._get_session()
         headers = {
@@ -458,13 +474,17 @@ class BikaClient:
         }
         last_error: Exception | None = None
         # 图片重试次数比接口更保守，避免坏图把整话拖慢
-        attempts = 1 + min(self.max_retry, 1)
+        if retries is None:
+            retries = min(self.max_retry, 1)
+        attempts = 1 + max(0, int(retries))
         for attempt in range(attempts):
             try:
                 async with session.get(
                     url,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=min(self.timeout, 25), connect=10),
+                    timeout=aiohttp.ClientTimeout(
+                        total=min(self.timeout, 25), connect=connect_timeout
+                    ),
                     **({"proxy": self.proxy} if self.proxy else {}),
                 ) as resp:
                     if resp.status == 200:
@@ -481,4 +501,62 @@ class BikaClient:
                 last_error = BikaError(f"图片下载网络错误：{exc}")
             if attempt < attempts - 1:
                 await asyncio.sleep(0.6 * (attempt + 1))
+        raise BikaError(str(last_error) if last_error else "图片下载失败")
+
+    @staticmethod
+    def _image_key(url: str) -> str:
+        """图片线路偏好的缓存 key：主机 + 路径命名空间。"""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(url)
+        path = parts.path or ""
+        if "/m/v1/" in path:
+            ns = "m/v1"
+        elif "/tobeimg/" in path:
+            ns = "tobeimg"
+        else:
+            ns = path.strip("/").split("/")[0][:12]
+        return f"{parts.hostname or ''}|{ns}"
+
+    def _image_candidates(self, url: str) -> list[str]:
+        """返回图片候选地址顺序：直连和镜像二选一失败后自动尝试另一个。"""
+        from .util import to_mirror_url
+
+        mirror = to_mirror_url(url, self.mirror_domain) if self.mirror_domain else url
+        if mirror == url:
+            return [url]
+        pref = self._image_pref.get(self._image_key(url))
+        if pref is None:
+            host_mode = self.image_host.lower()
+            if host_mode in {"直连", "direct"}:
+                pref = True
+            elif host_mode in {"镜像", "mirror"}:
+                pref = False
+            else:
+                # 新格式 m/v1 直连可用、镜像 404；旧格式 tobeimg 则镜像可用
+                pref = "/m/v1/" in url
+        return [url, mirror] if pref else [mirror, url]
+
+    async def download_image_auto(self, url: str, referer: str = "") -> bytes:
+        """自动在直连 / 镜像之间切换，并记住成功的线路。"""
+        candidates = self._image_candidates(url)
+        key = self._image_key(url)
+        last_error: BikaError | None = None
+        for candidate in candidates:
+            try:
+                data = await self.download_image(
+                    candidate, referer=referer, retries=0, connect_timeout=6
+                )
+                self._image_pref[key] = candidate == url
+                return data
+            except BikaError as exc:
+                last_error = exc
+        # 两个线路都失败：各自再重试一次
+        for candidate in candidates:
+            try:
+                data = await self.download_image(candidate, referer=referer, retries=1)
+                self._image_pref[key] = candidate == url
+                return data
+            except BikaError as exc:
+                last_error = exc
         raise BikaError(str(last_error) if last_error else "图片下载失败")

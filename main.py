@@ -185,6 +185,7 @@ class BikaPlugin(Star):
             "timeout": int(self._cfg("timeout", 30)),
             "image_quality": str(self._cfg("image_quality", "medium")),
             "max_retry": int(self._cfg("max_retry", 2)),
+            "image_host": str(self._cfg("image_host", "自动")),
         }
 
     def _ensure_client(self) -> BikaClient:
@@ -432,7 +433,7 @@ class BikaPlugin(Star):
         if not url:
             return None
         try:
-            return await client.download_image(self._map_image_url(url))
+            return await client.download_image_auto(url)
         except BikaError as exc:
             logger.debug("封面下载失败：%s", exc)
             return None
@@ -542,24 +543,38 @@ class BikaPlugin(Star):
         # 封面拼图单独发一条：图片被拦/失败也不影响文字榜单送达
         if bool(self._cfg("rank_collage", True)) and pillow_available():
             top = comics[: min(len(comics), 10)]
+            gathered = await asyncio.gather(
+                *(self._fetch_cover(client, comic) for comic in top),
+                return_exceptions=True,
+            )
+            # 保留 None 占位，名次与封面一一对齐（避免缺口/错位）
             covers = [
-                data
-                for data in await asyncio.gather(
-                    *(self._fetch_cover(client, comic) for comic in top)
-                )
-                if data
+                data if isinstance(data, (bytes, bytearray)) and data else None
+                for data in gathered
             ]
-            if covers:
+            if any(c is not None for c in covers):
                 out = self.pack_dir / f"rank_{tt}_{int(time.time())}.jpg"
                 try:
                     await asyncio.to_thread(rank_collage, covers, out)
-                    await self._send(
+                    ok = await self._send(
                         event,
                         "",
                         [Comp.Image.fromFileSystem(str(out))],
-                        retries=0,
+                        retries=1,
                         allow_text_fallback=False,
                     )
+                    if not ok:
+                        # 发送失败时缩小压缩后再试一次（更小消息体，降低被拦概率）
+                        small = await asyncio.to_thread(
+                            prepare_for_send, out, 150 * 1024, 1000
+                        )
+                        await self._send(
+                            event,
+                            "",
+                            [Comp.Image.fromFileSystem(str(small))],
+                            retries=1,
+                            allow_text_fallback=False,
+                        )
                 except Exception as exc:
                     logger.warning("生成排行榜封面拼图失败：%s", exc)
 
@@ -1175,9 +1190,7 @@ class BikaPlugin(Star):
     ) -> list[ChapterResult]:
         """逐话下载，进度与完成提示都发到当前会话（内容稍后发到目标会话）。"""
         concurrency = max(1, min(int(self._cfg("concurrency", 6)), 16))
-        downloader = ChapterDownloader(
-            client, concurrency=concurrency, url_transform=self._map_image_url
-        )
+        downloader = ChapterDownloader(client, concurrency=concurrency)
         results: list[ChapterResult] = []
         remaining = max_images
         comic_dir = self.download_dir / safe_filename(comic_id, "comic", 40)
@@ -1616,14 +1629,16 @@ class BikaPlugin(Star):
 
         image_path: Path | None = None
         if bool(self._cfg("rank_collage", True)) and pillow_available():
+            top = comics[: min(len(comics), 10)]
+            gathered = await asyncio.gather(
+                *(self._fetch_cover(client, comic) for comic in top),
+                return_exceptions=True,
+            )
             covers = [
-                data
-                for data in await asyncio.gather(
-                    *(self._fetch_cover(client, comic) for comic in comics[:10])
-                )
-                if data
+                data if isinstance(data, (bytes, bytearray)) and data else None
+                for data in gathered
             ]
-            if covers:
+            if any(c is not None for c in covers):
                 out = self.pack_dir / f"rank_push_{tt}_{int(time.time())}.jpg"
                 try:
                     await asyncio.to_thread(rank_collage, covers, out)

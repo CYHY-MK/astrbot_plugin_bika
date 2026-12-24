@@ -313,21 +313,24 @@ def long_image_from_images(
 # 排行榜封面拼图
 # ----------------------------------------------------------------------
 def rank_collage(
-    covers: list[bytes],
+    covers: list[bytes | None],
     out_path: Path,
     cols: int = 5,
     cell_w: int = 220,
     cell_h: int = 293,
     padding: int = 6,
 ) -> Path:
-    """把排行榜前 N 名的封面拼成一张图，并标上名次。"""
+    """把排行榜前 N 名的封面拼成一张图，并标上名次。
+
+    ``covers`` 里允许有 ``None``（封面下载失败）：会画出占位格并保留名次编号，
+    避免后面名次的封面错位缺号。
+    """
     pil = _load_pil()
     if pil is None:
         raise RuntimeError("未安装 Pillow，无法生成封面拼图")
     Image, ImageDraw, _ = pil
 
-    covers = [c for c in covers if c]
-    if not covers:
+    if not any(c for c in covers):
         raise RuntimeError("没有可用的封面")
 
     rows = (len(covers) + cols - 1) // cols
@@ -336,11 +339,28 @@ def rank_collage(
     canvas = Image.new("RGB", (width, height), (24, 24, 28))
     draw = ImageDraw.Draw(canvas)
     font = _find_font(26)
+    small_font = _find_font(16)
 
     for i, data in enumerate(covers):
         row, col = divmod(i, cols)
         x = padding + col * (cell_w + padding)
         y = padding + row * (cell_h + padding)
+        if not data:
+            # 占位格：保持名次对齐
+            draw.rectangle([x, y, x + cell_w, y + cell_h], fill=(48, 48, 56))
+            draw.text(
+                (x + cell_w // 2 - 24, y + cell_h // 2 - 12),
+                "暂无封面",
+                fill=(150, 150, 160),
+                font=small_font,
+            )
+            label = str(i + 1)
+            box_w = 20 if len(label) == 1 else 30
+            draw.rectangle(
+                [x, y, x + box_w + 10, y + 34], fill=(237, 151, 183)
+            )
+            draw.text((x + 7, y + 4), label, fill=(255, 255, 255), font=font)
+            continue
         try:
             with Image.open(io.BytesIO(data)) as img:
                 img = img.convert("RGB")

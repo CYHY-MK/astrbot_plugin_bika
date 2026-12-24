@@ -10,7 +10,7 @@ from pathlib import Path
 from astrbot.api import logger
 
 from .client import BikaClient, BikaError
-from .util import human_size, to_mirror_url
+from .util import human_size
 
 ProgressCallback = Callable[[int, int, int], Awaitable[None]]
 
@@ -66,13 +66,8 @@ class ChapterDownloader:
     ) -> None:
         self.client = client
         self.concurrency = max(1, min(int(concurrency or 5), 16))
-        if url_transform is None:
-            domain = client.mirror_domain
-
-            def url_transform(url: str) -> str:
-                return to_mirror_url(url, domain) if domain else url
-
-        self.url_transform = url_transform
+        # 默认不改写地址：由 client.download_image_auto 在直连/镜像间自动切换
+        self.url_transform = url_transform or (lambda url: url)
 
     async def download(
         self,
@@ -126,7 +121,7 @@ class ChapterDownloader:
             final_url = self.url_transform(url)
             async with semaphore:
                 try:
-                    data = await self.client.download_image(final_url)
+                    data = await self.client.download_image_auto(final_url)
                 except BikaError as exc:
                     logger.warning("下载图片失败 %s: %s", final_url, exc)
                     await mark_failed(index)

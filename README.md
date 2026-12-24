@@ -35,7 +35,7 @@
 | `account` / `password` | 空 | 哔咔账号与密码 |
 | `api_base` | `https://picaapi.go2778.com` | 接口线路，失败自动切备用 |
 | `proxy` | 空 | 代理，如 `http://127.0.0.1:7897` |
-| `image_host` | 镜像 | 图片域名换成镜像线路，大陆更稳 |
+| `image_host` | 自动 | 图片线路：自动 / 镜像优先 / 直连优先（失败自动切换） |
 | `image_quality` | `medium` | `medium` / `original` / `low` |
 | `pack_format` | 图片 | 优先级为空时的默认格式 |
 | `pack_fallback` | `["合并","zip","图片"]` | **发送优先级列表**，顺序即尝试顺序 |
@@ -116,7 +116,9 @@ PDF 加打开密码；密码会随文件消息一起提示。图片 / 长图无�
 ## 说明
 
 - 接口签名：`HMAC-SHA256(SECRET, lower(path + time + nonce + method + API_KEY))`，`nonce` 为 32 位网页版字符集随机串（镜像站 Cloudflare 会校验该格式）。
-- 图片地址由 `fileServer + /static/ + path` 拼接，默认替换为当前线路镜像域名。
+- 图片地址由 `fileServer + /static/ + path` 拼接。新格式 `m/v1/...` 直连 `storage1.picacomic.com`，
+  旧格式 `tobeimg/...` 走镜像线路；插件会自动选择并在失败时切换，同时记住可用线路。
+- 请求固定使用 IPv4（部分图片域名有 AAAA 记录但 IPv6 不通，会导致下载超时）。
 - 下载缓存在 `data/plugin_data/astrbot_plugin_bika/`，按 `cache_days` 自动清理。
 
 ## License
