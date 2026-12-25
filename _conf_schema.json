@@ -190,6 +190,18 @@
     "default": true,
     "hint": "把前 10 名封面拼成一张图一起发送（需要 Pillow）"
   },
+  "cover_prefetch": {
+    "description": "预取排行榜封面",
+    "type": "bool",
+    "default": true,
+    "hint": "后台定时拉取日/周/月榜前 10 名封面并缓存，减少排行指令时封面缺失"
+  },
+  "cover_prefetch_hours": {
+    "description": "封面预取间隔（小时）",
+    "type": "float",
+    "default": 6.0,
+    "hint": "每隔多久重新预取一次排行榜封面"
+  },
   "rank_push_size": {
     "description": "定时推送条数",
     "type": "int",

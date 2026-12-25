@@ -7,7 +7,7 @@
 
 ## 功能
 
-- 📊 **排行榜**：日榜 / 周榜 / 月榜，Top N + 封面拼图
+- 📊 **排行榜**：日榜 / 周榜 / 月榜，Top N + 封面拼图（封面本地缓存 + 后台预取）
 - ⏰ **定时推送**：日/周/月榜按时推到指定会话
 - 📂 **分区浏览**：列出全部分区，按分区 + 排序 + 页码浏览
 - 🔍 **搜索**：关键词搜索，支持翻页
@@ -46,6 +46,8 @@
 | `forward_interval` | 5 | 两条合并转发的最小间隔（秒） |
 | `upload_interval` | 3 | 两个文件上传的最小间隔（秒） |
 | `retry_delay` | 3 | 失败重试等待（第 N 次 = N × 该值） |
+| `cover_prefetch` | 开 | 后台预取日/周/月榜封面并缓存 |
+| `cover_prefetch_hours` | 6 | 封面预取间隔（小时） |
 | `pack_password` | 空 | 非空时 ZIP 加密 / PDF 加打开密码 |
 | `pack_password_random` / `pack_password_length` | 关 / 6 | 每个文件随机密码 |
 | `pack_password_notify` | 开 | 在消息里提示密码 |
@@ -117,9 +119,10 @@ PDF 加打开密码；密码会随文件消息一起提示。图片 / 长图无�
 ## 说明
 
 - 接口签名：`HMAC-SHA256(SECRET, lower(path + time + nonce + method + API_KEY))`，`nonce` 为 32 位网页版字符集随机串（镜像站 Cloudflare 会校验该格式）。
-- 图片地址由 `fileServer + /static/ + path` 拼接。新格式 `m/v1/...` 直连 `storage1.picacomic.com`，
-  旧格式 `tobeimg/...` 走镜像线路；插件会自动选择并在失败时切换，同时记住可用线路。
+- 图片地址由 `fileServer + /static/ + path` 拼接。新格式 `m/v1/...` 走 `part26.*` 镜像（直连 `storage1.picacomic.com` 兜底），
+  旧格式 `tobeimg/...` 走 `go2778.com` 镜像；插件会按顺序自动尝试并记住可用线路。
 - 请求固定使用 IPv4（部分图片域名有 AAAA 记录但 IPv6 不通，会导致下载超时）。
+- 排名封面会落到本地缓存（`covers/`），并每 `cover_prefetch_hours` 小时后台预取一次日/周/月榜封面。
 - 下载缓存在 `data/plugin_data/astrbot_plugin_bika/`，按 `cache_days` 自动清理。
 
 ## License

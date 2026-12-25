@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import re
 import time
@@ -120,8 +121,9 @@ class BikaPlugin(Star):
         self.data_dir = base
         self.download_dir = self.data_dir / "downloads"
         self.pack_dir = self.data_dir / "packs"
+        self.cover_dir = self.data_dir / "covers"
         self.session_file = self.data_dir / "session.json"
-        for path in (self.download_dir, self.pack_dir):
+        for path in (self.download_dir, self.pack_dir, self.cover_dir):
             path.mkdir(parents=True, exist_ok=True)
 
         self._client: BikaClient | None = None
@@ -136,6 +138,7 @@ class BikaPlugin(Star):
         self._last_send_at: float = 0.0
         self._push_state_file = self.data_dir / "push_state.json"
         self._schedule_task: asyncio.Task | None = None
+        self._cover_prefetch_task: asyncio.Task | None = None
 
         self._load_session()
 
@@ -153,9 +156,16 @@ class BikaPlugin(Star):
             self._schedule_task = asyncio.create_task(self._schedule_loop())
             self._bg_tasks.add(self._schedule_task)
             self._schedule_task.add_done_callback(self._bg_tasks.discard)
+        # 排行榜封面预缓存
+        if self._cover_prefetch_task is None or self._cover_prefetch_task.done():
+            self._cover_prefetch_task = asyncio.create_task(self._cover_prefetch_loop())
+            self._bg_tasks.add(self._cover_prefetch_task)
+            self._cover_prefetch_task.add_done_callback(self._bg_tasks.discard)
 
     async def terminate(self) -> None:
         """插件卸载 / 重载时关闭连接。"""
+        if self._cover_prefetch_task and not self._cover_prefetch_task.done():
+            self._cover_prefetch_task.cancel()
         if self._schedule_task and not self._schedule_task.done():
             self._schedule_task.cancel()
         if self._client is not None:
@@ -425,18 +435,106 @@ class BikaPlugin(Star):
         return False
 
     # ------------------------------------------------------------------
-    # 封面
+    # 封面（磁盘缓存 + 校验 + 预取）
     # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_image(data: bytes) -> bool:
+        """校验字节是不是一张能正常解码的图片。"""
+        if not data or len(data) < 64:
+            return False
+        head = data[:12]
+        magic_ok = (
+            head[:3] == b"\xff\xd8\xff"
+            or head[:8] == b"\x89PNG\r\n\x1a\n"
+            or head[:4] == b"RIFF"
+            or head[:6] in (b"GIF87a", b"GIF89a")
+            or head[:2] == b"BM"
+        )
+        if not magic_ok:
+            return False
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(data)) as img:
+                img.verify()
+            return True
+        except Exception:
+            return False
+
+    def _cover_cache_path(self, url: str) -> Path:
+        digest = hashlib.md5(url.encode("utf-8")).hexdigest()[:24]
+        return self.cover_dir / f"{digest}.img"
+
     async def _fetch_cover(self, client: BikaClient, comic: dict) -> bytes | None:
+        """取封面：优先读本地缓存（校验过），未命中再下载并写入缓存。"""
         thumb = comic.get("thumb") or {}
         url = BikaClient.page_image_url({"media": thumb})
         if not url:
             return None
-        try:
-            return await client.download_image_auto(url)
-        except BikaError as exc:
-            logger.debug("封面下载失败：%s", exc)
-            return None
+
+        cache_path = self._cover_cache_path(url)
+        if cache_path.exists():
+            try:
+                data = await asyncio.to_thread(cache_path.read_bytes)
+                if self._valid_image(data):
+                    return data
+            except OSError:
+                pass
+            try:
+                cache_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                data = await client.download_image_auto(url)
+                if self._valid_image(data):
+                    await asyncio.to_thread(cache_path.write_bytes, data)
+                    return data
+                last_exc = BikaError("封面不是有效图片")
+            except BikaError as exc:
+                last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(0.6)
+        logger.debug("封面下载失败：%s", last_exc)
+        return None
+
+    async def _cover_prefetch_loop(self) -> None:
+        """后台预取排行榜封面并缓存，减少排行指令时封面缺失。"""
+        await asyncio.sleep(20)
+        while True:
+            try:
+                if bool(self._cfg("cover_prefetch", True)):
+                    await self._prefetch_covers()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("哔咔封面预取失败：%s", exc)
+            hours = max(1.0, float(self._cfg("cover_prefetch_hours", 6) or 6))
+            await asyncio.sleep(hours * 3600)
+
+    async def _prefetch_covers(self) -> None:
+        client = self._ensure_client()
+        size = max(1, min(int(self._cfg("rank_size", 10)), 30))
+        done: set[str] = set()
+        for tt in ("H24", "D7", "D30"):
+            try:
+                comics = await client.leaderboard(tt)
+            except BikaError as exc:
+                logger.warning("哔咔封面预取：拉取 %s 榜失败：%s", tt, exc)
+                continue
+            top = comics[: min(size, 10)]
+            for comic in top:
+                cid = str(comic.get("_id") or "")
+                if cid in done:
+                    continue
+                done.add(cid)
+                try:
+                    await self._fetch_cover(client, comic)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("哔咔封面预取失败 %s: %s", cid, exc)
+        logger.info("哔咔封面预取完成，本轮处理 %s 个封面", len(done))
 
     # ==================================================================
     # 指令入口
@@ -556,6 +654,7 @@ class BikaPlugin(Star):
                 out = self.pack_dir / f"rank_{tt}_{int(time.time())}.jpg"
                 try:
                     await asyncio.to_thread(rank_collage, covers, out)
+                    small = out
                     ok = await self._send(
                         event,
                         "",
@@ -568,13 +667,46 @@ class BikaPlugin(Star):
                         small = await asyncio.to_thread(
                             prepare_for_send, out, 150 * 1024, 1000
                         )
-                        await self._send(
+                        ok = await self._send(
                             event,
                             "",
                             [Comp.Image.fromFileSystem(str(small))],
                             retries=1,
                             allow_text_fallback=False,
                         )
+                    if not ok:
+                        # 图片通道仍被拦：改走合并转发通道
+                        self_id = str(event.get_self_id() or "0")
+                        forward_nick = (
+                            str(self._cfg("forward_name", "漫画分享")) or "漫画分享"
+                        )[:12]
+                        node = Comp.Node(
+                            content=[Comp.Image.fromFileSystem(str(small))],
+                            name=forward_nick,
+                            uin=self_id,
+                        )
+                        ok = await self._send(
+                            event,
+                            "",
+                            [Comp.Nodes([node])],
+                            retries=1,
+                            allow_text_fallback=False,
+                        )
+                    if not ok:
+                        # 最后尝试以文件形式发送（中性文件名）
+                        ok = await self._send(
+                            event,
+                            "",
+                            [
+                                Comp.File(
+                                    name=f"bika_rank_{tt}.jpg", file=str(small)
+                                )
+                            ],
+                            retries=1,
+                            allow_text_fallback=False,
+                        )
+                    if not ok:
+                        logger.warning("排行榜拼图发送失败（已尝试图片/合并转发/文件）")
                 except Exception as exc:
                     logger.warning("生成排行榜封面拼图失败：%s", exc)
 
@@ -1672,7 +1804,22 @@ class BikaPlugin(Star):
         sent = 0
         for umo in self._push_targets().values():
             if image_path is not None:
-                await self._push_to(umo, [Comp.Image.fromFileSystem(str(image_path))])
+                ok_img = await self._push_to(
+                    umo, [Comp.Image.fromFileSystem(str(image_path))]
+                )
+                small = image_path
+                if not ok_img:
+                    small = await asyncio.to_thread(
+                        prepare_for_send, image_path, 150 * 1024, 1000
+                    )
+                    ok_img = await self._push_to(
+                        umo, [Comp.Image.fromFileSystem(str(small))]
+                    )
+                if not ok_img:
+                    await self._push_to(
+                        umo,
+                        [Comp.File(name=f"bika_rank_{tt}.jpg", file=str(small))],
+                    )
             if await self._push_to(umo, [Comp.Plain(text)]):
                 sent += 1
         return sent
@@ -1775,12 +1922,15 @@ class BikaPlugin(Star):
             return
         deadline = time.time() - days * 86400
         removed = 0
-        for root in (self.download_dir, self.pack_dir):
+        for root in (self.download_dir, self.pack_dir, self.cover_dir):
             if not root.exists():
                 continue
+            deadline_root = (
+                time.time() - max(days, 30) * 86400 if root == self.cover_dir else deadline
+            )
             for path in sorted(root.rglob("*"), reverse=True):
                 try:
-                    if path.is_file() and path.stat().st_mtime < deadline:
+                    if path.is_file() and path.stat().st_mtime < deadline_root:
                         path.unlink()
                         removed += 1
                     elif path.is_dir() and not any(path.iterdir()):

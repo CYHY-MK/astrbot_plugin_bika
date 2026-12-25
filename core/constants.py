@@ -47,6 +47,11 @@ DEFAULT_UA = (
 DEFAULT_API_BASE = "https://picaapi.go2778.com"
 API_BASES = (
     "https://picaapi.go2778.com",
+    "https://picaapi.part26.art",
+    "https://picaapi.part26.click",
+    "https://picaapi.part26.help",
+    "https://picaapi.part26.sbs",
+    "https://picaapi.part26.top",
     "https://picaapi.acbbb.com",
 )
 

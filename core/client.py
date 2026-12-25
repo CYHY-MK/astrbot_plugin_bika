@@ -9,7 +9,7 @@ import asyncio
 import base64
 import json
 import time
-from typing import Any
+from typing import Any, ClassVar
 
 import aiohttp
 from astrbot.api import logger
@@ -464,6 +464,7 @@ class BikaClient:
         referer: str = "",
         retries: int | None = None,
         connect_timeout: int = 10,
+        timeout: float | None = None,
     ) -> bytes:
         """下载图片，失败时自动重试。"""
         session = self._get_session()
@@ -473,6 +474,7 @@ class BikaClient:
             "referer": referer or WEB_REFERER,
         }
         last_error: Exception | None = None
+        total_timeout = timeout if timeout is not None else min(self.timeout, 25)
         # 图片重试次数比接口更保守，避免坏图把整话拖慢
         if retries is None:
             retries = min(self.max_retry, 1)
@@ -483,7 +485,7 @@ class BikaClient:
                     url,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(
-                        total=min(self.timeout, 25), connect=connect_timeout
+                        total=total_timeout, connect=connect_timeout
                     ),
                     **({"proxy": self.proxy} if self.proxy else {}),
                 ) as resp:
@@ -503,12 +505,32 @@ class BikaClient:
                 await asyncio.sleep(0.6 * (attempt + 1))
         raise BikaError(str(last_error) if last_error else "图片下载失败")
 
-    @staticmethod
-    def _image_key(url: str) -> str:
+    # 镜像根域（来自 PicaWeb 前端 configuredLive 配置）
+    IMAGE_ROOTS: ClassVar[tuple[str, ...]] = (
+        "part26.art",
+        "part26.click",
+        "part26.help",
+        "part26.sbs",
+        "part26.top",
+        "go2778.com",
+        "acbbb.com",
+    )
+
+    @classmethod
+    def _base_host(cls, host: str) -> str:
+        """把镜像域名还原成 picacomic.com 主机名。"""
+        for root in cls.IMAGE_ROOTS:
+            if host == root or host.endswith("." + root):
+                return host[: len(host) - len(root)] + "picacomic.com"
+        return host
+
+    @classmethod
+    def _image_key(cls, url: str) -> str:
         """图片线路偏好的缓存 key：主机 + 路径命名空间。"""
         from urllib.parse import urlsplit
 
         parts = urlsplit(url)
+        host = cls._base_host(parts.hostname or "")
         path = parts.path or ""
         if "/m/v1/" in path:
             ns = "m/v1"
@@ -516,46 +538,102 @@ class BikaClient:
             ns = "tobeimg"
         else:
             ns = path.strip("/").split("/")[0][:12]
-        return f"{parts.hostname or ''}|{ns}"
+        return f"{host}|{ns}"
 
-    def _image_candidates(self, url: str) -> list[str]:
-        """返回图片候选地址顺序：直连和镜像二选一失败后自动尝试另一个。"""
-        from .util import to_mirror_url
+    def _image_candidates(self, url: str) -> list[tuple[str, str]]:
+        """返回 ``[(候选 url, root)]`` 顺序：直连与各镜像根域依次尝试。"""
+        from urllib.parse import urlsplit, urlunsplit
 
-        mirror = to_mirror_url(url, self.mirror_domain) if self.mirror_domain else url
-        if mirror == url:
-            return [url]
-        pref = self._image_pref.get(self._image_key(url))
-        if pref is None:
-            host_mode = self.image_host.lower()
-            if host_mode in {"直连", "direct"}:
-                pref = True
-            elif host_mode in {"镜像", "mirror"}:
-                pref = False
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        known = host.endswith("picacomic.com") or any(
+            host == root or host.endswith("." + root) for root in self.IMAGE_ROOTS
+        )
+        if not known:
+            return [(url, "")]
+        base_host = self._base_host(host)
+        path = parts.path or ""
+        is_new = "/m/v1/" in path
+        host_mode = self.image_host.lower()
+
+        if host_mode in {"直连", "direct"}:
+            order = ["picacomic.com"]
+        elif host_mode in {"镜像", "mirror"}:
+            order = ([self.mirror_domain] if self.mirror_domain else []) or ["go2778.com"]
+            if is_new:
+                order = ["part26.art"] + order
+        elif is_new:
+            order = [
+                "part26.art",
+                "part26.click",
+                "part26.help",
+                "part26.sbs",
+                "part26.top",
+                "go2778.com",
+                "acbbb.com",
+                "picacomic.com",
+            ]
+        else:
+            order = [
+                "go2778.com",
+                "part26.art",
+                "part26.click",
+                "part26.help",
+                "part26.sbs",
+                "part26.top",
+                "acbbb.com",
+                "picacomic.com",
+            ]
+
+        saved = self._image_pref.get(self._image_key(url))
+        roots: list[str] = []
+        for root in ([saved] if saved else []) + order:
+            if root and root not in roots:
+                roots.append(root)
+
+        candidates: list[tuple[str, str]] = []
+        for root in roots:
+            if root == "picacomic.com":
+                target_host = base_host
             else:
-                # 新格式 m/v1 直连可用、镜像 404；旧格式 tobeimg 则镜像可用
-                pref = "/m/v1/" in url
-        return [url, mirror] if pref else [mirror, url]
+                target_host = base_host[: len(base_host) - len("picacomic.com")] + root
+            netloc = target_host + (f":{parts.port}" if parts.port else "")
+            candidates.append(
+                (
+                    urlunsplit(
+                        (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+                    ),
+                    root,
+                )
+            )
+        return candidates
 
     async def download_image_auto(self, url: str, referer: str = "") -> bytes:
-        """自动在直连 / 镜像之间切换，并记住成功的线路。"""
+        """自动在直连与多个镜像根域之间切换，并记住成功的线路。"""
         candidates = self._image_candidates(url)
         key = self._image_key(url)
         last_error: BikaError | None = None
-        for candidate in candidates:
+        # 第一轮：快速尝试（短超时），选中可用线路
+        for candidate, root in candidates:
             try:
                 data = await self.download_image(
-                    candidate, referer=referer, retries=0, connect_timeout=6
+                    candidate,
+                    referer=referer,
+                    retries=0,
+                    connect_timeout=5,
+                    timeout=10,
                 )
-                self._image_pref[key] = candidate == url
+                self._image_pref[key] = root
                 return data
             except BikaError as exc:
                 last_error = exc
-        # 两个线路都失败：各自再重试一次
-        for candidate in candidates:
+        # 第二轮：对前几个候选各自再重试一次
+        for candidate, root in candidates[:4]:
             try:
-                data = await self.download_image(candidate, referer=referer, retries=1)
-                self._image_pref[key] = candidate == url
+                data = await self.download_image(
+                    candidate, referer=referer, retries=1, connect_timeout=8
+                )
+                self._image_pref[key] = root
                 return data
             except BikaError as exc:
                 last_error = exc
