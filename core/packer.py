@@ -99,11 +99,13 @@ def zip_images(
     out_path: Path,
     arc_prefix: str = "",
     password: str = "",
+    arcnames: list[str] | None = None,
 ) -> Path:
     """把图片打成 ZIP（存储压缩）。
 
     Args:
         password: 非空且安装了 pyzipper 时使用 AES-256 加密。
+        arcnames: 可选，与 ``paths`` 一一对应的压缩包内路径。
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     pyzipper = _load_pyzipper() if password else None
@@ -116,23 +118,32 @@ def zip_images(
             encryption=pyzipper.WZ_AES,
         ) as zf:
             zf.setpassword(password.encode("utf-8"))
-            _write_zip_entries(zf, paths, arc_prefix)
+            _write_zip_entries(zf, paths, arc_prefix, arcnames)
         return out_path
 
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_STORED) as zf:
-        _write_zip_entries(zf, paths, arc_prefix)
+        _write_zip_entries(zf, paths, arc_prefix, arcnames)
     return out_path
 
 
-def _write_zip_entries(zf, paths: list[Path], arc_prefix: str) -> None:
+def _write_zip_entries(
+    zf,
+    paths: list[Path],
+    arc_prefix: str,
+    arcnames: list[str] | None = None,
+) -> None:
     total = 0
-    for path in paths:
+    for index, path in enumerate(paths):
         size = path.stat().st_size
         # ZIP32 单文件 / 总量限制
         if total + size > 3_800_000_000:
             logger.warning("ZIP 体积接近上限，剩余图片未加入：%s", path.name)
             break
-        zf.write(path, arcname=f"{arc_prefix}{path.name}" if arc_prefix else path.name)
+        if arcnames is not None and index < len(arcnames):
+            arcname = arcnames[index]
+        else:
+            arcname = f"{arc_prefix}{path.name}" if arc_prefix else path.name
+        zf.write(path, arcname=arcname)
         total += size
 
 
@@ -163,6 +174,25 @@ def pdf_from_images(
 ) -> Path:
     """把图片合成为单个 PDF（最多 30 页，便于测试与小批量使用）。"""
     out = _pdf_chunk(list(paths[:30]), out_path, max_side)
+    if password and pdf_encryption_available():
+        encrypt_pdf_file(out, password)
+    return out
+
+
+def pdf_from_images_single(
+    paths: list[Path], out_path: Path, password: str = ""
+) -> Path:
+    """把任意数量图片合成为一个 PDF（不分卷发送）。
+
+    页数较多时自动降低每页分辨率，把内存占用控制在可接受范围内。
+    """
+    pages = list(paths)
+    if not pages:
+        raise RuntimeError("没有可写入 PDF 的图片")
+    max_side = 1200
+    if len(pages) > 60:
+        max_side = max(700, int(1200 * (60 / len(pages)) ** 0.5))
+    out = _pdf_chunk(pages, out_path, max_side)
     if password and pdf_encryption_available():
         encrypt_pdf_file(out, password)
     return out

@@ -42,7 +42,7 @@ from .core.formatter import (
 from .core.packer import (
     long_image_from_images,
     pdf_encryption_available,
-    pdf_from_images_parts,
+    pdf_from_images_single,
     pillow_available,
     prepare_for_send,
     random_password,
@@ -1094,6 +1094,17 @@ class BikaPlugin(Star):
         digest = hashlib.md5(f"{comic_id}:{order}".encode("utf-8")).hexdigest()[:6]
         return f"bika_{order:03d}_{digest}"
 
+    def _file_stem_multi(self, orders: list[int], comic_id: str) -> str:
+        """多话合并成单个文件时的中性文件名前缀。"""
+        orders = list(orders) or [1]
+        if not bool(self._cfg("safe_filenames", True)):
+            if len(orders) == 1:
+                return f"{safe_filename(comic_id)}_{orders[0]:03d}"
+            return f"{safe_filename(comic_id)}_{orders[0]:03d}-{orders[-1]:03d}"
+        key = f"{comic_id}:{','.join(str(o) for o in orders)}"
+        digest = hashlib.md5(key.encode("utf-8")).hexdigest()[:6]
+        return f"bika_{orders[0]:03d}_{digest}"
+
     def _resolve_pack_password(self, override: str = "") -> str:
         """确定本次打包密码：指令 #密码 > 配置随机密码 > 配置固定密码。"""
         override = (override or "").strip()
@@ -1323,15 +1334,25 @@ class BikaPlugin(Star):
                         if bool(self._cfg("pack_password_notify", True))
                         else "\n🔒 已加密（密码未在消息中提示）"
                     )
+                # 整次下载的所有章节打成一个 ZIP（不分段发送）
+                orders = [result.order for result in results]
+                stem = self._file_stem_multi(orders, comic_id)
+                out = self.pack_dir / f"{stem}.zip"
+                all_paths: list[Path] = []
+                arcnames: list[str] = []
                 for result in results:
-                    stem = self._file_stem(title, result.order, comic_id)
-                    out = self.pack_dir / f"{stem}.zip"
+                    prefix = f"{result.order:03d}/"
+                    for index, path in enumerate(result.images, start=1):
+                        all_paths.append(path)
+                        arcnames.append(f"{prefix}{index:03d}{path.suffix}")
+                if all_paths:
                     await asyncio.to_thread(
                         zip_images,
-                        result.images,
+                        all_paths,
                         out,
-                        f"{stem}/",
+                        "",
                         zip_pwd,
+                        arcnames,
                     )
                     size = out.stat().st_size
                     if size > max_send_mb * 1024 * 1024:
@@ -1346,17 +1367,20 @@ class BikaPlugin(Star):
                                 )
                             ],
                         )
-                        continue
-                    if await send(
-                        [
-                            Comp.Plain(f"📦 {title} · 第 {result.order} 话{note}"),
-                            Comp.File(name=out.name, file=str(out)),
-                        ],
-                        interval=upload_iv,
-                    ):
-                        stats["done"].add(result.order)
-                    if stats["aborted"]:
-                        break
+                    else:
+                        label = f"第 {orders[0]} 话" if len(orders) == 1 else (
+                            f"第 {orders[0]}-{orders[-1]} 话（共 {len(orders)} 话）"
+                        )
+                        if await send(
+                            [
+                                Comp.Plain(
+                                    f"📦 {title} · {label} · {len(all_paths)} 张{note}"
+                                ),
+                                Comp.File(name=out.name, file=str(out)),
+                            ],
+                            interval=upload_iv,
+                        ):
+                            stats["done"].update(orders)
 
             elif fmt == "pdf":
                 pdf_pwd = password if pdf_encryption_available() else ""
@@ -1367,48 +1391,47 @@ class BikaPlugin(Star):
                         if bool(self._cfg("pack_password_notify", True))
                         else "\n🔒 已加密（密码未在消息中提示）"
                     )
+                # 整次下载的所有章节合成一个 PDF（不分卷）
+                orders = [result.order for result in results]
+                all_images: list[Path] = []
                 for result in results:
-                    stem = self._file_stem(title, result.order, comic_id)
-                    outs = await asyncio.to_thread(
-                        pdf_from_images_parts,
-                        result.images,
-                        self.pack_dir,
-                        stem,
-                        1200,
-                        30,
+                    all_images.extend(result.images)
+                if all_images:
+                    stem = self._file_stem_multi(orders, comic_id)
+                    out = self.pack_dir / f"{stem}.pdf"
+                    await asyncio.to_thread(
+                        pdf_from_images_single,
+                        all_images,
+                        out,
                         pdf_pwd,
                     )
-                    chapter_ok = True
-                    for part_index, out in enumerate(outs, start=1):
-                        size = out.stat().st_size
-                        if size > max_send_mb * 1024 * 1024:
-                            stats["skipped"] += 1
-                            await self._send(
-                                event,
-                                target,
-                                [
-                                    Comp.Plain(
-                                        f"⚠️ {out.name} 体积 {human_size(size)}，"
-                                        f"超过 {max_send_mb}MB 限制，已跳过发送。"
-                                    )
-                                ],
-                            )
-                            continue
-                        part = f"（{part_index}/{len(outs)}）" if len(outs) > 1 else ""
-                        ok = await send(
+                    size = out.stat().st_size
+                    if size > max_send_mb * 1024 * 1024:
+                        stats["skipped"] += 1
+                        await self._send(
+                            event,
+                            target,
                             [
-                                Comp.Plain(f"📄 {title} · 第 {result.order} 话{part}{note}"),
+                                Comp.Plain(
+                                    f"⚠️ {out.name} 体积 {human_size(size)}，"
+                                    f"超过 {max_send_mb}MB 限制，已跳过发送。"
+                                )
+                            ],
+                        )
+                    else:
+                        label = f"第 {orders[0]} 话" if len(orders) == 1 else (
+                            f"第 {orders[0]}-{orders[-1]} 话（共 {len(orders)} 话）"
+                        )
+                        if await send(
+                            [
+                                Comp.Plain(
+                                    f"📄 {title} · {label} · {len(all_images)} 页{note}"
+                                ),
                                 Comp.File(name=out.name, file=str(out)),
                             ],
                             interval=upload_iv,
-                        )
-                        chapter_ok = chapter_ok and ok
-                        if stats["aborted"]:
-                            break
-                    if chapter_ok:
-                        stats["done"].add(result.order)
-                    if stats["aborted"]:
-                        break
+                        ):
+                            stats["done"].update(orders)
 
             elif fmt == "长图":
                 for result in results:
